@@ -1,231 +1,115 @@
-import sqlite3
-import uuid
+import os, uuid, tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+import streamlit as st
+from supabase import create_client
 
-BASE_DIR = Path(__file__).resolve().parents[1]
-DB_PATH = BASE_DIR / "database" / "vendorflow.db"
-UPLOAD_DIR = BASE_DIR / "uploads"
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg"}
+def _config(key, default=None):
+    value = os.getenv(key)
+    if value: return value
+    try: value = st.secrets.get(key, default)
+    except Exception: value = default
+    return value if value not in (None, "") else default
 
-def get_connection():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+@st.cache_resource
+def _client():
+    url, key = _config("SUPABASE_URL"), _config("SUPABASE_SERVICE_ROLE_KEY")
+    if not url or not key:
+        raise RuntimeError("Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to Streamlit Secrets.")
+    return create_client(url, key)
+
+def _bucket(): return _config("SUPABASE_STORAGE_BUCKET", "vendor-documents")
+def _now(): return datetime.now(timezone.utc).isoformat()
 
 def init_db():
-    with get_connection() as conn:
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS vendors (
-            vendor_id TEXT PRIMARY KEY,
-            company_name TEXT NOT NULL,
-            contact_name TEXT,
-            email TEXT,
-            pan TEXT,
-            gstin TEXT,
-            bank_account TEXT,
-            ifsc TEXT,
-            country TEXT,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS processing_runs (
-            run_id TEXT PRIMARY KEY,
-            vendor_id TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'Submitted',
-            started_at TEXT NOT NULL,
-            completed_at TEXT,
-            llm_provider TEXT,
-            decision_reason TEXT,
-            FOREIGN KEY(vendor_id) REFERENCES vendors(vendor_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS documents (
-            document_id TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            original_filename TEXT NOT NULL,
-            stored_path TEXT NOT NULL,
-            file_type TEXT NOT NULL,
-            uploaded_at TEXT NOT NULL,
-            FOREIGN KEY(run_id) REFERENCES processing_runs(run_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS validation_results (
-            validation_id TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            check_name TEXT NOT NULL,
-            result TEXT NOT NULL,
-            details TEXT,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(run_id) REFERENCES processing_runs(run_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS execution_events (
-            event_id TEXT PRIMARY KEY,
-            run_id TEXT NOT NULL,
-            stage TEXT NOT NULL,
-            status TEXT NOT NULL,
-            details TEXT,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(run_id) REFERENCES processing_runs(run_id)
-        );
-        """)
+    c = _client()
+    c.table("vendors").select("vendor_id").limit(1).execute()
+    c.table("processing_runs").select("run_id").limit(1).execute()
 
 def create_vendor_submission(data, uploaded_files):
-    now = datetime.now(timezone.utc).isoformat()
-    vendor_id = "V-" + uuid.uuid4().hex[:10].upper()
-    run_id = "RUN-" + uuid.uuid4().hex[:10].upper()
-    vendor_dir = UPLOAD_DIR / run_id
-    vendor_dir.mkdir(parents=True, exist_ok=True)
-
-    saved_docs = []
-    for uploaded in uploaded_files:
-        suffix = Path(uploaded.name).suffix.lower()
-        if suffix not in ALLOWED_EXTENSIONS:
-            raise ValueError(f"Unsupported file type: {suffix}")
-        document_id = "DOC-" + uuid.uuid4().hex[:10].upper()
-        safe_name = Path(uploaded.name).name.replace(" ", "_")
-        destination = vendor_dir / f"{document_id}_{safe_name}"
-        destination.write_bytes(uploaded.getvalue())
-        saved_docs.append((document_id, uploaded.name, str(destination), suffix))
-
-    with get_connection() as conn:
-        conn.execute("""
-            INSERT INTO vendors (
-                vendor_id, company_name, contact_name, email, pan, gstin,
-                bank_account, ifsc, country, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            vendor_id, data["company_name"], data["contact_name"], data["email"],
-            data["pan"], data["gstin"], data["bank_account"], data["ifsc"],
-            data["country"], now
-        ))
-        conn.execute("""
-            INSERT INTO processing_runs (run_id, vendor_id, status, started_at)
-            VALUES (?, ?, 'Submitted', ?)
-        """, (run_id, vendor_id, now))
-        for document_id, filename, path, suffix in saved_docs:
-            conn.execute("""
-                INSERT INTO documents (
-                    document_id, run_id, original_filename, stored_path, file_type, uploaded_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-            """, (document_id, run_id, filename, path, suffix, now))
-        conn.execute("""
-            INSERT INTO execution_events (event_id, run_id, stage, status, details, created_at)
-            VALUES (?, ?, 'Submission received', 'Completed', ?, ?)
-        """, ("EVT-" + uuid.uuid4().hex[:10].upper(), run_id,
-              f"Vendor intake saved; {len(saved_docs)} document(s) attached.", now))
-    return run_id
+    c, now = _client(), _now()
+    vendor_id, run_id = "V-"+uuid.uuid4().hex[:10].upper(), "RUN-"+uuid.uuid4().hex[:10].upper()
+    docs = []
+    try:
+        for uploaded in uploaded_files:
+            suffix = Path(uploaded.name).suffix.lower()
+            if suffix not in ALLOWED_EXTENSIONS: raise ValueError(f"Unsupported file type: {suffix}")
+            doc_id = "DOC-"+uuid.uuid4().hex[:10].upper()
+            path = f"{run_id}/{doc_id}_{Path(uploaded.name).name.replace(' ', '_')}"
+            c.storage.from_(_bucket()).upload(path, uploaded.getvalue(),
+                file_options={"content-type": getattr(uploaded, "type", None) or "application/octet-stream", "upsert": "false"})
+            docs.append({"document_id":doc_id,"run_id":run_id,"original_filename":uploaded.name,
+                         "stored_path":path,"file_type":suffix,"uploaded_at":now})
+        c.table("vendors").insert({"vendor_id":vendor_id,"company_name":data["company_name"],
+            "contact_name":data.get("contact_name"),"email":data.get("email"),"pan":data.get("pan"),
+            "gstin":data.get("gstin"),"bank_account":data.get("bank_account"),"ifsc":data.get("ifsc"),
+            "country":data.get("country"),"created_at":now}).execute()
+        c.table("processing_runs").insert({"run_id":run_id,"vendor_id":vendor_id,"status":"Submitted","started_at":now}).execute()
+        if docs: c.table("documents").insert(docs).execute()
+        add_execution_event(run_id,"Submission received","Completed",f"Vendor intake saved; {len(docs)} document(s) attached.")
+        return run_id
+    except Exception:
+        for d in docs:
+            try: c.storage.from_(_bucket()).remove([d["stored_path"]])
+            except Exception: pass
+        raise
 
 def get_recent_runs(limit=100):
-    with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT r.run_id, v.vendor_id, v.company_name, r.status,
-                   r.started_at, r.completed_at, r.llm_provider, r.decision_reason,
-                   (SELECT COUNT(*) FROM documents d WHERE d.run_id = r.run_id) AS document_count
-            FROM processing_runs r
-            JOIN vendors v ON v.vendor_id = r.vendor_id
-            ORDER BY r.started_at DESC
-            LIMIT ?
-        """, (limit,)).fetchall()
-    return [dict(row) for row in rows]
-
-
-import uuid
-
+    c = _client()
+    runs = c.table("processing_runs").select("run_id,vendor_id,status,started_at,completed_at,llm_provider,decision_reason").order("started_at",desc=True).limit(limit).execute().data or []
+    if not runs: return []
+    ids = list({r["vendor_id"] for r in runs})
+    vendors = c.table("vendors").select("vendor_id,company_name").in_("vendor_id",ids).execute().data or []
+    names = {v["vendor_id"]:v["company_name"] for v in vendors}
+    run_ids = [r["run_id"] for r in runs]
+    docs = c.table("documents").select("run_id").in_("run_id",run_ids).execute().data or []
+    counts = {}
+    for d in docs: counts[d["run_id"]] = counts.get(d["run_id"],0)+1
+    for r in runs:
+        r["company_name"] = names.get(r["vendor_id"],"Unknown vendor")
+        r["document_count"] = counts.get(r["run_id"],0)
+    return runs
 
 def get_run_context(run_id):
-    with get_connection() as conn:
-        run = conn.execute("""
-            SELECT r.run_id, r.vendor_id, v.company_name,
-                   v.contact_name, v.email, v.pan, v.gstin,
-                   v.bank_account, v.ifsc, v.country
-            FROM processing_runs r
-            JOIN vendors v ON v.vendor_id = r.vendor_id
-            WHERE r.run_id = ?
-        """, (run_id,)).fetchone()
+    c = _client()
+    row = c.table("processing_runs").select("run_id,vendor_id,vendors(company_name,contact_name,email,pan,gstin,bank_account,ifsc,country)").eq("run_id",run_id).single().execute().data
+    if not row: raise ValueError("Processing run not found")
+    vendor = {"run_id":row["run_id"],"vendor_id":row["vendor_id"],**(row.get("vendors") or {})}
+    rows = c.table("documents").select("original_filename,stored_path,file_type").eq("run_id",run_id).execute().data or []
+    temp = Path(tempfile.mkdtemp(prefix=f"vendorflow_{run_id}_"))
+    docs = []
+    for i,d in enumerate(rows):
+        content = c.storage.from_(_bucket()).download(d["stored_path"])
+        local = temp / f"{i}_{Path(d['original_filename']).name}"
+        local.write_bytes(content)
+        docs.append({**d,"stored_path":str(local)})
+    return vendor, docs
 
-        documents = conn.execute("""
-            SELECT original_filename, stored_path, file_type
-            FROM documents
-            WHERE run_id = ?
-        """, (run_id,)).fetchall()
+def add_execution_event(run_id,stage,status,details):
+    _client().table("execution_events").insert({"event_id":"EVT-"+uuid.uuid4().hex[:10].upper(),
+        "run_id":run_id,"stage":stage,"status":status,"details":details,"created_at":_now()}).execute()
 
-    if not run:
-        raise ValueError("Processing run not found")
+def save_validation_results(run_id,results):
+    if not results: return
+    now=_now()
+    rows=[{"validation_id":"VAL-"+uuid.uuid4().hex[:10].upper(),"run_id":run_id,
+        "check_name":r["check_name"],"result":r["result"],"details":r.get("details"),"created_at":now} for r in results]
+    _client().table("validation_results").insert(rows).execute()
 
-    return dict(run), [dict(doc) for doc in documents]
-
-
-def add_execution_event(run_id, stage, status, details):
-    now = datetime.now(timezone.utc).isoformat()
-
-    with get_connection() as conn:
-        conn.execute("""
-            INSERT INTO execution_events
-            (event_id, run_id, stage, status, details, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            "EVT-" + uuid.uuid4().hex[:10].upper(),
-            run_id, stage, status, details, now
-        ))
-
-
-def save_validation_results(run_id, results):
-    now = datetime.now(timezone.utc).isoformat()
-
-    with get_connection() as conn:
-        for result in results:
-            conn.execute("""
-                INSERT INTO validation_results
-                (validation_id, run_id, check_name, result, details, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (
-                "VAL-" + uuid.uuid4().hex[:10].upper(),
-                run_id,
-                result["check_name"],
-                result["result"],
-                result["details"],
-                now
-            ))
-
-
-def update_run(run_id, status, reason, provider=None):
-    completed = datetime.now(timezone.utc).isoformat()
-
-    with get_connection() as conn:
-        conn.execute("""
-            UPDATE processing_runs
-            SET status = ?,
-                decision_reason = ?,
-                llm_provider = ?,
-                completed_at = ?
-            WHERE run_id = ?
-        """, (status, reason, provider, completed, run_id))
-
+def update_run(run_id,status,reason,provider=None):
+    _client().table("processing_runs").update({"status":status,"decision_reason":reason,
+        "llm_provider":provider,"completed_at":_now()}).eq("run_id",run_id).execute()
 
 def get_run_events(run_id):
-    with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT stage, status, details, created_at
-            FROM execution_events
-            WHERE run_id = ?
-            ORDER BY created_at
-        """, (run_id,)).fetchall()
-
-    return [dict(row) for row in rows]
-
+    return _client().table("execution_events").select("stage,status,details,created_at").eq("run_id",run_id).order("created_at").execute().data or []
 
 def get_run_validations(run_id):
-    with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT check_name, result, details, created_at
-            FROM validation_results
-            WHERE run_id = ?
-            ORDER BY created_at
-        """, (run_id,)).fetchall()
+    return _client().table("validation_results").select("check_name,result,details,created_at").eq("run_id",run_id).order("created_at").execute().data or []
 
-    return [dict(row) for row in rows]
+def save_run_result(run_id,result):
+    _client().table("run_results").upsert({"run_id":run_id,"result":result,"updated_at":_now()}).execute()
 
+def get_run_result(run_id):
+    response=_client().table("run_results").select("result").eq("run_id",run_id).maybe_single().execute()
+    return (response.data or {}).get("result")
