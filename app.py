@@ -9,7 +9,8 @@ from database.database import (
     create_vendor_submission,
     get_recent_runs,
     get_run_events,
-    get_run_validations
+    get_run_validations,
+    get_run_result
 )
 
 from modules.document_processor import extract_documents
@@ -822,15 +823,28 @@ elif page == "Live Execution":
 
     st.title("Workflow Execution Monitor")
 
-    run_id = st.session_state.get("last_run_id")
+    available_runs = get_recent_runs(1000)
 
-    if not run_id:
-
-        st.info(
-            "Submit a vendor first to inspect its execution."
-        )
-
+    if not available_runs:
+        st.info("No vendor executions are available yet.")
     else:
+        run_ids = [item["run_id"] for item in available_runs]
+        preferred_run = st.session_state.get("last_run_id")
+        default_index = run_ids.index(preferred_run) if preferred_run in run_ids else 0
+
+        run_id = st.selectbox(
+            "Select a previous execution",
+            options=run_ids,
+            index=default_index,
+            format_func=lambda value: next(
+                (
+                    f"{item['company_name']} | {item['status']} | {item['run_id']}"
+                    for item in available_runs if item["run_id"] == value
+                ),
+                value
+            ),
+            key="selected_historical_run"
+        )
 
         st.caption(
             f"Execution ID: {run_id}"
@@ -871,7 +885,7 @@ elif page == "Live Execution":
                 "No validation results recorded."
             )
 
-        result = st.session_state.get("last_result")
+        result = get_run_result(run_id)
 
         if result:
 
