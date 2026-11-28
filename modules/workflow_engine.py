@@ -10,7 +10,8 @@ from database.database import (
     get_run_context,
     add_execution_event,
     save_validation_results,
-    update_run
+    update_run,
+    save_run_result
 )
 
 
@@ -351,7 +352,7 @@ def process_vendor(run_id, precomputed_ai_results=None):
             f"Preliminary decision: {status}. {reason}"
         )
 
-        return {
+        result = {
             "success": True,
             "run_id": run_id,
             "status": status,
@@ -361,6 +362,8 @@ def process_vendor(run_id, precomputed_ai_results=None):
             "comparisons": comparison_results,
             "validations": validation_results
         }
+        save_run_result(run_id, result)
+        return result
 
     except Exception as exc:
 
@@ -381,7 +384,7 @@ def process_vendor(run_id, precomputed_ai_results=None):
         except Exception:
             pass
 
-        return {
+        result = {
             "success": False,
             "run_id": run_id,
             "status": "Processing Error",
@@ -391,3 +394,8 @@ def process_vendor(run_id, precomputed_ai_results=None):
             "comparisons": [],
             "validations": []
         }
+        try:
+            save_run_result(run_id, result)
+        except Exception:
+            pass
+        return result
